@@ -109,7 +109,7 @@ def _csv_value(val, text_column: bool) -> str:
     prints missing as an empty field. So the encoding of "no value" depends on
     whether the column carries text anywhere in the session.
     """
-    if val is None or (isinstance(val, float) and math.isnan(val)):
+    if val is None or val == "" or (isinstance(val, float) and math.isnan(val)):
         return "" if text_column else "NaN"
     if isinstance(val, float):
         return _fmt_float(val)
@@ -126,7 +126,7 @@ def _text_columns(rows: list[dict]) -> set[str]:
     text: set[str] = set()
     for row in rows:
         for k, v in row.items():
-            if isinstance(v, str):
+            if isinstance(v, str) and v:  # "" is the unset-color placeholder
                 text.add(k)
     return text
 

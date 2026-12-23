@@ -1,14 +1,18 @@
 """
 BlackRockLoader — main user-facing class.
 
-Reads the role-split Blackrock files for one session and exports the same
+Reads the role-split Blackrock files for one recording session and exports the same
 products as the MATLAB BlackrockLoader / BackRockFileLoader.m, with the same
 filenames minus the `_matlab` suffix:
   HUB-*.nev  -> experiment comments + comment timing  (-> expmeta .txt, trials .csv)
   NSP-*.ns2  -> eye data (+ photodiode on ch 4-6)     (-> _eye.mat, _photodiode.mat)
   Hub-*.ns2  -> local field potential                 (-> _lfp.mat)
-  HUB-*.nev  -> online spike timing                   (-> _spikes.mat)
-  HUB-*.nev  -> online spike waveforms (opt-in)       (-> _spikes_waveform.mat)
+  HUB-*.nev + NSP-*.nev -> online spike timing, merged   (-> _spikes.mat)
+  HUB-*.nev + NSP-*.nev -> online spike waveforms (opt-in) (-> _spikes_waveform.mat)
+A date folder can hold several sessions, each tagged t<HHMM> in its file names.
+Every lookup is scoped to one session's files, and the exports are named
+Blackrock_<date>_<tLabel>_*.
+
 Comments and online spikes normally share the HUB-*.nev file. Exception: for a
 short window in mid-2026 comments were written to NSP-*.nev instead, so they
 fall back from HUB to NSP when the HUB file carries none.
@@ -25,10 +29,10 @@ Spike pipeline (source-agnostic):
   A source-specific *reader* produces the common per-spike arrays
   ``(times, channel, unit[, waveform, ticks])`` -> the shared, source-agnostic
   ``segment_spikes`` / ``segment_waveforms`` align them to trials -> export.
-  Today the only reader is ``_read_online_spikes`` (online HUB NEV). Offline
+  Today the only reader is ``_read_spike_source`` (online HUB/NSP NEV). Offline
   (sorted) spikes drop in later by adding a parallel ``_read_offline_spikes`` +
   ``load_offline_spikes`` / ``export_offline_spikes`` that reuse the SAME
-  segmenters and the shared ``drop_units`` filter, writing ``offline_spike`` /
+  segmenters and the shared ``filter_spikes`` filter, writing ``offline_spike`` /
   ``offline_spike_waveform`` outputs. Only the information source differs.
 """
 
@@ -58,7 +62,14 @@ from ._parser import (
     print_parse_report,
     validate_event_maps,
 )
-from ._spikes import drop_units, segment_spikes
+from ._sessions import (
+    as_prefixes,
+    find_sessions,
+    print_session_inventory,
+    session_key_of,
+    session_label_of,
+)
+from ._spikes import filter_spikes, merge_spike_sources, segment_spikes
 from ._waveforms import segment_waveforms
 
 
@@ -88,7 +99,7 @@ class BlackRockLoader:
     """
     Load a Blackrock session and export experiment metadata + trial data, plus
     optional trial-segmented eye / LFP / photodiode (.ns2) and online-spike
-    (HUB .nev) products.
+    (HUB/NSP .nev) products.
 
     Construction is folder-based, mirroring BackRockFileLoader.m: no filenames
     needed. `session_path` is the directory that holds the `raw_data` and
@@ -107,10 +118,16 @@ class BlackRockLoader:
         Directory containing the `data_type` and `output_folder` sub-folders.
     date : str
         Year-month-date folder, e.g. "2026-06-17". Also used in output filenames.
+    session : str, optional
+        Which recording session of the date folder to load: its label ("t1151")
+        or full key, as printed by ``list_sessions``. Not needed when the folder
+        holds one session; with several, omitting it is an error rather than a
+        guess (use ``run_batch`` to export them all).
     data_type : str
         Raw-data sub-folder name. Default "raw_data".
     nev_filename : str, optional
-        Explicit comment .nev filename instead of prefix auto-pick.
+        Explicit comment .nev filename instead of prefix auto-pick. Also selects
+        the session when `session` is not given.
     load_eye : bool
         If True, load and segment the NSP-*.ns2 eye file.
     eye_marker : str
@@ -139,19 +156,27 @@ class BlackRockLoader:
         unit into the scale factor so every product really is µV — physically
         consistent, but eye/photodiode then differ from MATLAB by 1000x.
     load_online_spikes : bool
-        If True, load and rasterize online spikes from the HUB-*.nev file.
+        If True, load and rasterize online spikes from the HUB/NSP .nev files.
     spike_nev_filename : str, optional
-        Explicit spike .nev filename instead of prefix auto-pick.
+        Explicit spike .nev filename; only that file is read.
+    spike_prefix : str or sequence of str
+        Spike sources. Default ("HUB", "NSP"): every one that carries spikes is
+        read and merged in time order. Pass "HUB" or "NSP" for one file only.
+    spike_channels : sequence of int, optional
+        Electrode ids to keep. Default None = all. Analog input k is electrode
+        128 + k, so ainp16 = 144.
     load_online_wave : bool
-        If True, also read per-spike waveforms from the HUB-*.nev file and
+        If True, also read per-spike waveforms from the spike .nev files and
         segment them into a dense per-trial array (microVolts). Off by default
         because the dense array can be large; implies reading spikes (waveforms
-        come from the same file). Also fills info.MeanWaveform on the spike product.
+        come from the same files). Also fills info.MeanWaveform on the spike product.
     include_unsorted : bool
-        If True, keep every online-spike "unit", including unsorted threshold
-        crossings (unit 0) and noise (unit 255). Default False -> only sorted
-        units are kept, which applies to BOTH the spike raster and the waveform
-        export and keeps the dense waveform array small.
+        Keep unsorted threshold crossings (unit 0). Default True. Applies to
+        BOTH the spike raster and the waveform export; False keeps the dense
+        waveform array small.
+    exclude_noise : bool
+        Drop spikes Central flagged as noise (unit 255). Default True.
+        Independent of `include_unsorted`.
     pre_ms, post_ms : float
         Trial-segmentation buffers (ms): window = [Start - pre, End + post].
         Default 500 each.
@@ -190,6 +215,7 @@ class BlackRockLoader:
         session_path: str | Path,
         date: str,
         *,
+        session: str | None = None,
         data_type: str = "raw_data",
         nev_filename: str | None = None,
         load_eye: bool = False,
@@ -203,8 +229,11 @@ class BlackRockLoader:
         to_microvolts: bool = False,
         load_online_spikes: bool = False,
         spike_nev_filename: str | None = None,
+        spike_prefix=C.SPIKE_PREFIX,
+        spike_channels=None,
         load_online_wave: bool = False,
-        include_unsorted: bool = False,
+        include_unsorted: bool = True,
+        exclude_noise: bool = True,
         pre_ms: float = C.SEGMENT_PRE_MS,
         post_ms: float = C.SEGMENT_POST_MS,
         bin_ms: float = C.SEGMENT_BIN_MS,
@@ -231,6 +260,12 @@ class BlackRockLoader:
         self.photodiode_use_separate_file = photodiode_use_separate_file
         self.to_microvolts = to_microvolts
 
+        # ── Session scope. Every auto-pick below is limited to files sharing
+        # session_key; None (no session found) leaves the whole folder. ─────
+        self.session_key, self.session_label = self._resolve_session(
+            session, nev_filename
+        )
+
         # ── Comment .nev candidates (HUB primary, NSP fallback) ──────────────
         # The comment source is finalised at load time (the first candidate that
         # actually carries comments wins), matching MATLAB's HUB -> NSP fallback.
@@ -243,8 +278,8 @@ class BlackRockLoader:
             self._comment_candidates = [
                 p
                 for p in (
-                    self._pick_by_prefix(self.data_folder, "*.nev", C.COMMENT_PREFIX_PRIMARY),
-                    self._pick_by_prefix(self.data_folder, "*.nev", C.COMMENT_PREFIX_LEGACY),
+                    self._pick_by_prefix("nev", C.COMMENT_PREFIX_PRIMARY),
+                    self._pick_by_prefix("nev", C.COMMENT_PREFIX_LEGACY),
                 )
                 if p is not None
             ]
@@ -260,9 +295,7 @@ class BlackRockLoader:
                     raise FileNotFoundError(f"Eye file not found: {path}")
                 self.eye_path = path
             else:
-                self.eye_path = self._pick_by_prefix(
-                    self.data_folder, f"*.{self.eye_marker}", C.EYE_PREFIX
-                )
+                self.eye_path = self._pick_by_prefix(self.eye_marker, C.EYE_PREFIX)
             if self.eye_path is None and verbose:
                 print(
                     f"No {C.EYE_PREFIX}-*.{self.eye_marker} eye file found; "
@@ -273,9 +306,7 @@ class BlackRockLoader:
         # prefix, so it resolves independently. ─────────────────────────────
         self.lfp_path: Path | None = None
         if load_lfp:
-            self.lfp_path = self._pick_by_prefix(
-                self.data_folder, f"*.{C.LFP_IDENTIFIER}", C.LFP_PREFIX
-            )
+            self.lfp_path = self._pick_by_prefix(C.LFP_IDENTIFIER, C.LFP_PREFIX)
             if self.lfp_path is None and verbose:
                 print(
                     f"No {C.LFP_PREFIX}-*.{C.LFP_IDENTIFIER} LFP file found; "
@@ -289,42 +320,47 @@ class BlackRockLoader:
         self.photodiode_path: Path | None = None
         self.photodiode_from_eye = False
 
-        # ── Online spikes / waveforms (HUB-*.nev), gated ─────────────────────
-        # Waveforms come from the same HUB-*.nev as spikes, so load_online_wave
-        # implies resolving (and reading) the spike file. The spike raster is
+        # ── Online spikes / waveforms (HUB/NSP .nev), gated ──────────────────
+        # Waveforms come from the same .nev files as spikes, so load_online_wave
+        # implies resolving (and reading) the spike files. The spike raster is
         # only exported when load_online_spikes was requested in its own right.
         self._export_online_spikes = load_online_spikes
         self.load_online_wave = load_online_wave
         self.include_unsorted = include_unsorted
-        self.spike_nev_path: Path | None = None
+        self.exclude_noise = exclude_noise
+        self.spike_channels = None if spike_channels is None else tuple(spike_channels)
+        self.spike_nev_paths: list[Path] = []
         if load_online_spikes or load_online_wave:
             if spike_nev_filename is not None:
                 path = self.data_folder / spike_nev_filename
                 if not path.exists():
                     raise FileNotFoundError(f"Spike NEV file not found: {path}")
-                self.spike_nev_path = path
+                self.spike_nev_paths = [path]
             else:
-                self.spike_nev_path = self._pick_by_prefix(
-                    self.data_folder, "*.nev", C.SPIKE_PREFIX
-                )
-            if self.spike_nev_path is None and verbose:
+                picks = [
+                    self._pick_by_prefix("nev", p) for p in as_prefixes(spike_prefix)
+                ]
+                self.spike_nev_paths = list(dict.fromkeys(p for p in picks if p))
+            if not self.spike_nev_paths and verbose:
                 print(
-                    f"No {C.SPIKE_PREFIX}-*.nev spike file found; "
+                    f"No {'/'.join(as_prefixes(spike_prefix))}-*.nev spike file found; "
                     "skipping spike/waveform load."
                 )
 
         self.output_dir = self.session_path / output_folder / date
 
         if verbose:
+            print(f"Session       : {self.session_label or '(none found)'}")
             cand = ", ".join(p.name for p in self._comment_candidates) or "(none)"
             print(f"Comment NEV   : {cand}")
             if self.eye_path is not None:
                 print(f"Eye file      : {self.eye_path.name}")
             if self.lfp_path is not None:
                 print(f"LFP file      : {self.lfp_path.name}")
-            if self.spike_nev_path is not None:
+            if self.spike_nev_paths:
                 role = "spikes+waveforms" if self.load_online_wave else "spikes"
-                print(f"Spike NEV     : {self.spike_nev_path.name} ({role})")
+                names = ", ".join(p.name for p in self.spike_nev_paths)
+                print(f"Spike NEV     : {names} ({role})")
             print(f"Output dir    : {self.output_dir}")
 
         # Parsed products
@@ -351,27 +387,67 @@ class BlackRockLoader:
 
     # ── File detection helpers ────────────────────────────────────────────
 
-    @staticmethod
-    def _pick_by_prefix(folder: Path, pattern: str, prefix: str) -> Path | None:
-        """Largest file in `folder` matching glob `pattern` whose name starts
-        with `prefix` (case-insensitive). Returns None if nothing matches.
+    def _resolve_session(
+        self, session: str | None, nev_filename: str | None
+    ) -> tuple[str | None, str | None]:
+        """(key, label) of the session to load; (None, None) if the folder has none."""
+        found = find_sessions(self.data_folder)
+        labels = ", ".join(s["label"] for s in found) or "(none)"
+        if session is not None:
+            hits = [s for s in found if session in (s["label"], s["key"])]
+            if not hits:
+                raise ValueError(
+                    f"No session {session!r} in {self.data_folder}. Available: {labels}"
+                )
+        elif nev_filename is not None:
+            key = session_key_of(nev_filename)
+            hits = [s for s in found if s["key"] == key]
+            if not hits:
+                return key, session_label_of(key)
+        elif len(found) > 1:
+            raise ValueError(
+                f"{self.data_folder} holds {len(found)} sessions: {labels}. "
+                "Pass session='<label>', or use run_batch to export them all."
+            )
+        else:
+            hits = found
+        return (hits[0]["key"], hits[0]["label"]) if hits else (None, None)
 
-        Matches MATLAB's pickByPrefix, which also takes the largest byte size —
-        not the newest or alphabetically first.
+    def _pick_by_prefix(self, ext: str, prefix: str) -> Path | None:
+        """Largest ``.ext`` file of the current session whose name starts with
+        `prefix` (case-insensitive). Returns None if nothing matches.
+
+        Matches MATLAB's listFiles + pickByPrefix, which also take the largest
+        byte size — not the newest or alphabetically first.
         """
-        pre = prefix.lower()
-        matches = [p for p in folder.glob(pattern) if p.name.lower().startswith(pre)]
-        if not matches:
-            return None
-        return max(matches, key=lambda p: p.stat().st_size)  # largest wins
+        matches = [
+            p
+            for p in self.data_folder.glob(f"*.{ext}")
+            if p.name.lower().startswith(prefix.lower())
+            and (self.session_key is None or session_key_of(p.name) == self.session_key)
+        ]
+        return max(matches, key=lambda p: p.stat().st_size, default=None)
+
+    @staticmethod
+    def list_sessions(
+        session_path: str | Path, date: str, *, data_type: str = "raw_data"
+    ) -> list[dict]:
+        """
+        Print and return the recording sessions in one date folder, by file name
+        only (nothing is opened). Pass a session's "label" as `session=`.
+        """
+        folder = Path(session_path) / data_type / date
+        sessions = find_sessions(folder)
+        print_session_inventory(sessions, folder)
+        return sessions
 
     @classmethod
     def list_nev_files(
         cls, session_path: str | Path, date: str, *, data_type: str = "raw_data"
     ) -> list[Path]:
         """
-        List the .nev files in a session's raw-data folder (largest first), with
-        sizes. Use this to choose a `nev_filename` when several recordings exist.
+        List the .nev files in a date's raw-data folder (largest first), with
+        sizes. See list_sessions for the same files grouped by session.
 
         Returns the list of paths; also prints them when called interactively.
         """
@@ -436,46 +512,55 @@ class BlackRockLoader:
         return found
 
     @staticmethod
+    def _file_stem(date: str, label: str | None) -> str:
+        """Export filename stem, ``Blackrock_<date>_<tLabel>``."""
+        return f"Blackrock_{date}_{label}" if label else f"Blackrock_{date}"
+
+    @classmethod
     def _exports_exist(
-        session_path: str | Path, date: str, output_folder: str
+        cls, session_path: str | Path, date: str, label: str, output_folder: str
     ) -> bool:
-        """True if both the expmeta .txt and trials .csv already exist for `date`."""
+        """True if a session's expmeta .txt and trials .csv both already exist."""
         out = Path(session_path) / output_folder / date
-        return (
-            (out / f"Blackrock_{date}_expmeta.txt").exists()
-            and (out / f"Blackrock_{date}_trials.csv").exists()
-        )
+        stem = cls._file_stem(date, label)
+        return (out / f"{stem}_expmeta.txt").exists() and (
+            out / f"{stem}_trials.csv"
+        ).exists()
 
     # ── Properties ────────────────────────────────────────────────────────
     # Filenames match the MATLAB export exactly, minus the `_matlab` suffix.
 
     @property
+    def file_stem(self) -> str:
+        return self._file_stem(self.date_str, self.session_label)
+
+    @property
     def txt_path(self) -> Path:
-        return self.output_dir / f"Blackrock_{self.date_str}_expmeta.txt"
+        return self.output_dir / f"{self.file_stem}_expmeta.txt"
 
     @property
     def csv_path(self) -> Path:
-        return self.output_dir / f"Blackrock_{self.date_str}_trials.csv"
+        return self.output_dir / f"{self.file_stem}_trials.csv"
 
     @property
     def eye_mat_path(self) -> Path:
-        return self.output_dir / f"Blackrock_{self.date_str}_eye.mat"
+        return self.output_dir / f"{self.file_stem}_eye.mat"
 
     @property
     def lfp_mat_path(self) -> Path:
-        return self.output_dir / f"Blackrock_{self.date_str}_lfp.mat"
+        return self.output_dir / f"{self.file_stem}_lfp.mat"
 
     @property
     def photodiode_mat_path(self) -> Path:
-        return self.output_dir / f"Blackrock_{self.date_str}_photodiode.mat"
+        return self.output_dir / f"{self.file_stem}_photodiode.mat"
 
     @property
     def spikes_mat_path(self) -> Path:
-        return self.output_dir / f"Blackrock_{self.date_str}_spikes.mat"
+        return self.output_dir / f"{self.file_stem}_spikes.mat"
 
     @property
     def waveforms_mat_path(self) -> Path:
-        return self.output_dir / f"Blackrock_{self.date_str}_spikes_waveform.mat"
+        return self.output_dir / f"{self.file_stem}_spikes_waveform.mat"
 
     # ── Loading ────────────────────────────────────────────────────────────
 
@@ -753,9 +838,7 @@ class BlackRockLoader:
                 )
             return self
 
-        path = self._pick_by_prefix(
-            self.data_folder, f"*.{C.PHOTODIODE_IDENTIFIER}", C.PHOTODIODE_PREFIX
-        )
+        path = self._pick_by_prefix(C.PHOTODIODE_IDENTIFIER, C.PHOTODIODE_PREFIX)
         if path is None:
             raise FileNotFoundError(
                 f"No {C.PHOTODIODE_PREFIX}-*.{C.PHOTODIODE_IDENTIFIER} photodiode "
@@ -769,48 +852,66 @@ class BlackRockLoader:
 
     def load_online_spikes(self, nev_path: str | Path | None = None) -> "BlackRockLoader":
         """
-        Load online spike timing (HUB-*.nev). Populates self.spike_times
-        (seconds), self.spike_channel, self.spike_unit and self.spike_ticks
-        (raw uint64), ready for segment_spikes / export_online_spikes. If the
-        loader was built with load_online_wave=True, also populates
-        self.spike_waveform (microVolts, shape (nSpikes, nSamp)).
+        Load online spike timing. Every resolved spike .nev that carries spikes
+        is read and the sources are merged in time order (front-end arrays land
+        in the HUB file, an external spike on an analog input in the NSP file),
+        then filtered by unit and electrode. `nev_path` reads that one file.
+
+        Populates self.spike_times (seconds), self.spike_channel, self.spike_unit
+        and self.spike_ticks (raw uint64), ready for segment_spikes /
+        export_online_spikes. If the loader was built with load_online_wave=True,
+        also populates self.spike_waveform (microVolts, shape (nSpikes, nSamp)).
         """
-        nev_path = Path(nev_path) if nev_path is not None else self.spike_nev_path
-        if nev_path is None:
+        import numpy as np
+
+        paths = [Path(nev_path)] if nev_path is not None else self.spike_nev_paths
+        if not paths:
             raise RuntimeError(
                 "No spike file resolved; construct with load_online_spikes=True "
                 "(or load_online_wave=True)."
             )
+        names = ", ".join(p.name for p in paths)
         if self.verbose:
-            print(f"Loading spikes: {nev_path.name}")
+            print(f"Loading spikes: {names}")
 
-        (
-            times_s,
-            channel,
-            unit,
-            waveform,
-            ticks,
-            time_res,
-            n_dropped,
-        ) = self._read_online_spikes(
-            nev_path,
-            read_waveforms=self.load_online_wave,
-            include_unsorted=self.include_unsorted,
-        )
-        self.spike_times = times_s
-        self.spike_channel = channel
-        self.spike_unit = unit
-        self.spike_waveform = waveform
-        self.spike_ticks = ticks
-        self.spike_time_res = time_res
+        sources = [self._read_spike_source(p, self.load_online_wave) for p in paths]
+        sources = [s for s in sources if s is not None]
+        if not sources:
+            raise ValueError(f"No spike timestamps in {names}")
+        merged = merge_spike_sources(sources)
+
+        # Filter before the float scaling, so only kept waveforms are converted.
+        drop = []
+        if not self.include_unsorted:
+            drop.append(C.UNSORTED_UNIT_ID)
+        if self.exclude_noise:
+            drop.append(C.NOISE_UNIT_ID)
+        spikes = filter_spikes(merged, drop_units=drop, keep_channels=self.spike_channels)
+
+        self.spike_ticks = spikes["ticks"]
+        self.spike_time_res = spikes["time_res"]
+        self.spike_times = spikes["ticks"].astype(float) / spikes["time_res"]
+        self.spike_channel = spikes["channel"]
+        self.spike_unit = spikes["unit"]
+        self.spike_waveform = None
+        if spikes["waveform"] is not None:
+            # Factor computed in float64, product taken in float32, as MATLAB does.
+            self.spike_waveform = spikes["waveform"].astype(np.float32) * spikes[
+                "scale"
+            ][:, None].astype(np.float32)
 
         if self.verbose:
-            msg = f"  {len(times_s)} spikes loaded"
-            if n_dropped:
-                msg += f" (dropped {n_dropped} unsorted/noise)"
-            if waveform is not None:
-                msg += f" (waveforms {waveform.shape[1]} samples/spike)"
-            print(msg)
+            n_kept = self.spike_ticks.size
+            msg = "; ".join(f"{s['name']}: {s['ticks'].size}" for s in sources)
+            msg += f"; kept {n_kept}, dropped {merged['ticks'].size - n_kept}"
+            filters = []
+            if drop:
+                filters.append(f"unit(s) {drop}")
+            if self.spike_channels:
+                filters.append(f"channels not in {list(self.spike_channels)}")
+            if filters:
+                msg += f" ({', '.join(filters)})"
+            print(f"  {msg}")
 
         return self
 
@@ -1046,7 +1147,7 @@ class BlackRockLoader:
         -------
         waveforms_mat_path or None
             None (and nothing written) when there are no spikes to export — e.g.
-            all were unsorted/noise and dropped (include_unsorted=False).
+            all were dropped by the unit / channel filter.
         """
         if self.trials is None:
             raise RuntimeError("Call load_nev() before export_online_wave().")
@@ -1057,7 +1158,7 @@ class BlackRockLoader:
             )
         if len(self.spike_waveform) == 0:
             if self.verbose:
-                print("  No sorted spikes found; skipping waveform export.")
+                print("  No spikes left after filtering; skipping waveform export.")
             return None
 
         online_spike_waveform = segment_waveforms(
@@ -1143,11 +1244,11 @@ class BlackRockLoader:
             except Exception as e:
                 print(f"  LFP loading failed: {e}")
 
-        if self.spike_nev_path is not None:
+        if self.spike_nev_paths:
             try:
                 self.load_online_spikes()
                 if self._export_online_spikes:
-                    # Written even with zero sorted spikes, as MATLAB does.
+                    # Written even with zero spikes kept, as MATLAB does.
                     self.export_online_spikes()
                     filenames.append(self.spikes_mat_path.name)
                 if self.load_online_wave:
@@ -1181,8 +1282,11 @@ class BlackRockLoader:
         load_lfp: bool = False,
         load_photodiode: bool = False,
         load_online_spikes: bool = False,
+        spike_prefix=C.SPIKE_PREFIX,
+        spike_channels=None,
         load_online_wave: bool = False,
-        include_unsorted: bool = False,
+        include_unsorted: bool = True,
+        exclude_noise: bool = True,
         pre_ms: float = C.SEGMENT_PRE_MS,
         post_ms: float = C.SEGMENT_POST_MS,
         bin_ms: float = C.SEGMENT_BIN_MS,
@@ -1191,11 +1295,12 @@ class BlackRockLoader:
         verbose: bool = True,
     ) -> list[dict]:
         """
-        Load and export several date folders in one call.
+        Load and export every recording session of one or more date folders.
 
-        Builds one single-date BlackRockLoader per date and runs it, reusing the
-        same parse/export pipeline. A date that fails (e.g. missing comment .nev,
-        parse error) is recorded and skipped so the batch always finishes.
+        Inventories the sessions of every folder first (by file name, so it is
+        instant), then builds one BlackRockLoader per session and runs it. A
+        session that fails (e.g. parse error), or a date with no comment .nev, is
+        recorded and skipped so the batch always finishes.
 
         Parameters
         ----------
@@ -1206,45 +1311,70 @@ class BlackRockLoader:
             and process every ``YYYY-MM-DD`` folder under
             ``session_path / data_type`` (sorted).
         skip_existing : bool
-            Skip dates whose expmeta .txt and trials .csv already exist, so a
-            re-run only processes new folders. Default False.
+            Skip sessions whose expmeta .txt and trials .csv already exist, so a
+            re-run only processes new ones. Default False.
         Everything else
-            Forwarded to each per-date loader (see BlackRockLoader).
+            Forwarded to each per-session loader (see BlackRockLoader).
 
         Returns
         -------
-        list[dict] — one per date, each with keys:
-            "date", "status" ("ok" | "skipped" | "failed"),
+        list[dict] — one per session, each with keys:
+            "date", "session" (label; None if the date has no session), "status" ("ok" | "skipped" | "failed"),
             and ("output_dir", "files") on success or "error" on failure.
         """
         session_path = Path(session_path)
         date_list = cls._resolve_dates(session_path, dates, data_type)
 
+        # Step 1 - inventory every session before loading anything
+        jobs: list[tuple[str, str | None]] = []
+        for d in date_list:
+            folder = session_path / data_type / d
+            sessions = find_sessions(
+                folder, spike_prefix=spike_prefix, eye_marker=eye_marker.lstrip(".")
+            )
+            if verbose:
+                print_session_inventory(sessions, folder)
+            jobs += [(d, s["label"]) for s in sessions] or [(d, None)]
+
+        # Step 2 - load -> parse -> export, once per session
         results: list[dict] = []
-        n = len(date_list)
+        n = len(jobs)
         if verbose:
-            print(f"Batch: {n} date folder(s)")
+            print(f"Batch: {n} session(s) in {len(date_list)} date folder(s)")
 
-        for i, d in enumerate(date_list, 1):
-            prefix = f"[{i}/{n}] {d}"
+        for i, (d, label) in enumerate(jobs, 1):
+            prefix = f"[{i}/{n}] {d} {label or ''}".rstrip()
+            entry = {"date": d, "session": label}
 
-            if skip_existing and cls._exports_exist(session_path, d, output_folder):
+            if label is None:
+                error = f"no comment .nev found in {session_path / data_type / d}"
+                print(f"{prefix}  ... FAILED ({error})")
+                results.append({**entry, "status": "failed", "error": error})
+                continue
+
+            if skip_existing and cls._exports_exist(
+                session_path, d, label, output_folder
+            ):
                 print(f"{prefix}  ... SKIPPED (already exported)")
-                results.append({"date": d, "status": "skipped"})
+                results.append({**entry, "status": "skipped"})
                 continue
 
             try:
                 loader = cls(
                     session_path,
                     d,
+                    session=label,
                     data_type=data_type,
                     load_eye=load_eye,
                     eye_marker=eye_marker,
                     load_lfp=load_lfp,
                     load_photodiode=load_photodiode,
                     load_online_spikes=load_online_spikes,
+                    spike_prefix=spike_prefix,
+                    spike_channels=spike_channels,
                     load_online_wave=load_online_wave,
                     include_unsorted=include_unsorted,
+                    exclude_noise=exclude_noise,
                     pre_ms=pre_ms,
                     post_ms=post_ms,
                     bin_ms=bin_ms,
@@ -1254,11 +1384,11 @@ class BlackRockLoader:
                 output_dir, files = loader.run()
                 print(f"{prefix}  ... OK")
                 results.append(
-                    {"date": d, "status": "ok", "output_dir": output_dir, "files": files}
+                    {**entry, "status": "ok", "output_dir": output_dir, "files": files}
                 )
             except Exception as e:  # continue-on-error
                 print(f"{prefix}  ... FAILED ({e})")
-                results.append({"date": d, "status": "failed", "error": str(e)})
+                results.append({**entry, "status": "failed", "error": str(e)})
 
         n_ok = sum(r["status"] == "ok" for r in results)
         n_skip = sum(r["status"] == "skipped" for r in results)
@@ -1413,26 +1543,15 @@ class BlackRockLoader:
         times_s = [float(t) / self._tick_rate for t in deduped_ticks]
         return deduped_comments, times_s, deduped_ticks
 
-    def _read_online_spikes(
-        self,
-        nev_path: Path,
-        read_waveforms: bool = False,
-        include_unsorted: bool = False,
-    ):
-        """Online spike reader: open the HUB NEV via brpylib and extract spike
-        timing into the common per-spike representation.
+    @staticmethod
+    def _read_spike_source(nev_path: Path, read_waveforms: bool = False) -> dict | None:
+        """Read one NEV's spikes, unfiltered, as a ``merge_spike_sources`` source.
 
-        Returns (times_s, channel, unit, waveform, ticks, time_res, n_dropped) —
-        the same shape a future ``_read_offline_spikes`` would return, so both
-        feed the shared ``segment_spikes`` / ``segment_waveforms``. ``waveform``
-        is None unless ``read_waveforms`` is True, in which case it is an
-        (nSpikes, nSamp) float32 array of microVolts (raw int16 scaled per
-        electrode, like the MATLAB version). ``ticks`` are the raw uint64
-        timestamps, kept so segment_waveforms can subtract in exact integers.
-        When ``include_unsorted`` is False, spikes whose unit is in
-        C.UNSORTED_UNIT_IDS (0 unsorted, 255 noise) are dropped via the shared
-        ``drop_units`` helper before scaling (the memory saver); ``n_dropped``
-        counts how many were removed. Raises ValueError if no spikes."""
+        Returns None when the file carries no spikes. ``ticks`` stay raw uint64
+        for the exact-integer window arithmetic; waveforms stay int16 beside a
+        per-spike ``scale`` (µV per digit = DigitizationFactor (nV/bit) / 1000,
+        looked up by electrode id, with NPMK's overflow fix; NaN when the header does not list it).
+        """
         import numpy as np
 
         _patch_numpy_for_brpylib()
@@ -1448,67 +1567,30 @@ class BlackRockLoader:
         data = nev.getdata(
             elec_ids="all", wave_read="read" if read_waveforms else "no_read"
         )
-        tick_rate = float(nev.basic_header["TimeStampResolution"])
-
         spikes = data.get("spike_events", {})
-        raw_ticks = spikes.get("TimeStamps", [])
-        if len(raw_ticks) == 0:
-            raise ValueError(f"No spike timestamps in {nev_path}.")
+        if len(spikes.get("TimeStamps", [])) == 0:
+            return None
 
-        # TimeStamps are raw ticks; keep them as uint64 for the exact-integer
-        # relative-time path, and divide for the seconds view that everything
-        # else works in. (Channel = electrode id.)
-        ticks = np.asarray(raw_ticks, dtype=np.uint64)
-        times_s = ticks.astype(float) / tick_rate
-        channel = np.asarray(spikes.get("Channel", []), dtype=float)
-        unit = np.asarray(spikes.get("Unit", []), dtype=float)
-
-        # raw int16 waveforms (kept int until after masking to save memory)
-        raw = None
-        if read_waveforms:
-            raw = spikes.get("Waveforms")
-            if raw is None:
-                raise ValueError(
-                    "Spike NEV has no waveform data (wave_read returned none); "
-                    "this file may have been recorded without online waveforms."
+        channel = np.asarray(spikes["Channel"], dtype=float)
+        waveform = scale = None
+        if read_waveforms and spikes.get("Waveforms") is not None:
+            waveform = np.asarray(spikes["Waveforms"])  # (nSpikes, nSamp) int16
+            factor = {
+                h["ElectrodeID"]: C.DIGITIZATION_OVERFLOW.get(
+                    h["DigitizationFactor"], h["DigitizationFactor"]
                 )
-            raw = np.asarray(raw)  # (nSpikes, nSamp), int16
-
-        # Drop unsorted (unit 0) / noise (unit 255) before the float scaling so
-        # the dense waveform array only ever holds sorted units. drop_units is
-        # the shared, source-agnostic filter (a future offline reader reuses it).
-        n_dropped = 0
-        if not include_unsorted:
-            times_s, channel, unit, raw, ticks, n_dropped = drop_units(
-                times_s, channel, unit, raw, ticks
-            )
-
-        waveform = None
-        if read_waveforms:
-            waveform = self._scale_waveforms(nev, raw, channel)
-        return times_s, channel, unit, waveform, ticks, tick_rate, n_dropped
-
-    @staticmethod
-    def _scale_waveforms(nev, raw, channel):
-        """Convert raw int16 spike waveforms to microVolts.
-
-        ``raw`` is the (nSpikes, nSamp) int16 array from
-        ``spike_events["Waveforms"]`` (already masked by the caller). Each
-        electrode's NEUEVWAV extended header carries a DigitizationFactor
-        (nV/bit); microVolts = raw * DigitizationFactor / 1000, matching the
-        MATLAB BlackrockLoader (DigitalFactor / 1000). The factor is computed in
-        float64 and the product taken in float32, as MATLAB does."""
-        import numpy as np
-
-        # electrode id -> DigitizationFactor (nV/bit) from NEUEVWAV headers
-        factor_map = {
-            h["ElectrodeID"]: h["DigitizationFactor"]
-            for h in nev.extended_headers
-            if "ElectrodeID" in h and "DigitizationFactor" in h
+                / 1000.0
+                for h in nev.extended_headers
+                if "ElectrodeID" in h and "DigitizationFactor" in h
+            }
+            ids, spike_row = np.unique(channel, return_inverse=True)
+            scale = np.array([factor.get(int(c), np.nan) for c in ids])[spike_row]
+        return {
+            "name": nev_path.name,
+            "time_res": float(nev.basic_header["TimeStampResolution"]),
+            "ticks": np.asarray(spikes["TimeStamps"], dtype=np.uint64),
+            "channel": channel,
+            "unit": np.asarray(spikes["Unit"], dtype=float),
+            "waveform": waveform,
+            "scale": scale,
         }
-        channel = np.asarray(channel, dtype=float)
-        factors = np.array(
-            [factor_map.get(int(c), 0.0) / 1000.0 for c in channel], dtype=float
-        )
-        # microVolts = raw int16 * (nV/bit) / 1000
-        return np.asarray(raw, dtype=np.float32) * factors[:, None].astype(np.float32)

@@ -2,13 +2,15 @@
 Spike trial segmentation (source-agnostic).
 Rasterizes spikes into one binary slice per trial, mirroring
 BlackrockLoader.segmentSpikes in the MATLAB version. ``segment_spikes`` and the
-shared ``drop_units`` helper take only loose arrays
+shared ``filter_spikes`` helper take only loose arrays
 (``spike_times/channel/unit``), so they work for any spike source — online
-(HUB NEV) today, offline (sorted) later — differing only in the reader that
+(HUB/NSP NEV) today, offline (sorted) later — differing only in the reader that
 produces those arrays.
 """
 
 from __future__ import annotations
+
+import warnings
 
 import numpy as np
 
@@ -17,55 +19,75 @@ from ._constants import (
     SEGMENT_POST_MS,
     SEGMENT_PRE_MS,
     SPIKE_ISI_VIOLATION_MS,
-    UNSORTED_UNIT_IDS,
 )
 from ._continuous import _trial_bounds, exact_tick_grid
 
 
-def drop_units(
-    spike_times: np.ndarray,
-    spike_channel: np.ndarray,
-    spike_unit: np.ndarray,
-    spike_waveform: np.ndarray | None = None,
-    spike_ticks: np.ndarray | None = None,
-    *,
-    drop_ids=UNSORTED_UNIT_IDS,
-):
-    """Drop spikes whose unit id is in ``drop_ids`` (default: unsorted 0 + noise 255).
+def merge_spike_sources(sources: list[dict]) -> dict:
+    """Concatenate the spikes of several files and sort them by tick.
 
-    Source-agnostic filter shared by every spike reader: it applies one keep-mask
-    ``~np.isin(spike_unit, drop_ids)`` across the parallel per-spike arrays so
-    they stay index-aligned. A future offline reader can reuse this (passing its
-    own ``drop_ids`` if its "unsorted/noise" convention differs).
+    Port of BlackrockLoader.mergeSpikeSources. Each source is a dict with
+    ``name``, ``time_res``, ``ticks`` (uint64), ``channel``, ``unit``,
+    ``waveform`` ((nSpikes, nSamp) int16 or None) and ``scale`` (µV per digit
+    per spike, or None). Returns the same fields merged, without ``name``.
 
-    Parameters
-    ----------
-    spike_times, spike_channel, spike_unit : np.ndarray
-        Parallel per-spike arrays (one entry per spike).
-    spike_waveform : np.ndarray or None
-        Optional (nSpikes, nSamp) per-spike waveform array, filtered along axis 0.
-        Stays ``None`` when not provided.
-    spike_ticks : np.ndarray or None
-        Optional per-spike raw uint64 clock ticks, filtered alongside so the
-        exact-tick path in segment_waveforms stays aligned.
-    drop_ids : iterable
-        Unit ids to remove. Empty -> drops nothing.
-
-    Returns
-    -------
-    (spike_times, spike_channel, spike_unit, spike_waveform, spike_ticks, n_dropped)
+    Raises ValueError when the sources run on different clocks, reuse an
+    electrode id (the merged channel identity would be ambiguous), or disagree
+    on waveform length.
     """
-    spike_unit = np.asarray(spike_unit)
-    keep = ~np.isin(spike_unit, np.asarray(drop_ids))
-    n_dropped = int((~keep).sum())
-    spike_times = np.asarray(spike_times)[keep]
-    spike_channel = np.asarray(spike_channel)[keep]
-    spike_unit = spike_unit[keep]
-    if spike_waveform is not None:
-        spike_waveform = np.asarray(spike_waveform)[keep]
-    if spike_ticks is not None:
-        spike_ticks = np.asarray(spike_ticks)[keep]
-    return spike_times, spike_channel, spike_unit, spike_waveform, spike_ticks, n_dropped
+    names = ", ".join(s["name"] for s in sources)
+    clocks = [s["time_res"] for s in sources]
+    if len(set(clocks)) > 1:
+        raise ValueError(f"Spike sources use different clocks (TimeRes {clocks}): {names}")
+
+    ids, n_files = np.unique(
+        np.concatenate([np.unique(s["channel"]) for s in sources]), return_counts=True
+    )
+    if np.any(n_files > 1):
+        shared = [int(c) for c in ids[n_files > 1]]
+        raise ValueError(
+            f"Spike sources share electrode ID(s) {shared}: {names}. "
+            "Restrict spike_prefix to one source."
+        )
+
+    ticks = np.concatenate([s["ticks"] for s in sources])
+    order = np.argsort(ticks, kind="stable")
+    waveform = scale = None
+    has_wf = [s["waveform"] is not None for s in sources]
+    if all(has_wf):
+        if len({s["waveform"].shape[1] for s in sources}) > 1:
+            raise ValueError(f"Spike sources have different waveform lengths: {names}")
+        waveform = np.concatenate([s["waveform"] for s in sources])[order]
+        scale = np.concatenate([s["scale"] for s in sources])[order]
+    elif any(has_wf):
+        warnings.warn(
+            "Waveforms missing from some spike sources; waveforms skipped.", stacklevel=2
+        )
+    return {
+        "time_res": clocks[0],
+        "ticks": ticks[order],
+        "channel": np.concatenate([s["channel"] for s in sources])[order],
+        "unit": np.concatenate([s["unit"] for s in sources])[order],
+        "waveform": waveform,
+        "scale": scale,
+    }
+
+
+def filter_spikes(spikes: dict, *, drop_units=(), keep_channels=None) -> dict:
+    """Drop spikes by unit id and, optionally, keep only some electrodes.
+
+    Source-agnostic: one keep-mask is applied across every per-spike array of a
+    ``merge_spike_sources`` dict, so they stay index-aligned.
+    ``keep_channels=None`` (or empty) keeps every electrode.
+    """
+    keep = ~np.isin(spikes["unit"], list(drop_units))
+    if keep_channels is not None and len(keep_channels):
+        keep &= np.isin(spikes["channel"], list(keep_channels))
+    out = dict(spikes)
+    for field in ("ticks", "channel", "unit", "waveform", "scale"):
+        if out[field] is not None:
+            out[field] = out[field][keep]
+    return out
 
 
 def channel_keys(spike_channel: np.ndarray, spike_unit: np.ndarray):

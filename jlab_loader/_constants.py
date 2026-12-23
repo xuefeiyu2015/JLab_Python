@@ -10,7 +10,9 @@ COMMENT_PREFIX_PRIMARY = "HUB"   # HUB-*.nev: comments + comment timing
 # "_LEGACY" names the ROLE (second in line), not the age -- those files are
 # NEWER than the HUB ones it falls back from.
 COMMENT_PREFIX_LEGACY = "NSP"
-SPIKE_PREFIX = "HUB"             # HUB-*.nev: online spike timing + waveforms
+# Online spike sources, MERGED in time order: HUB = front-end arrays; NSP = e.g.
+# an external spike fed into analog input 16 (electrode 128 + 16 = 144).
+SPIKE_PREFIX = ("HUB", "NSP")
 EYE_PREFIX = "NSP"               # NSP-*.ns2: eye data (+ photodiode by default)
 EYE_IDENTIFIER = "ns2"           # eye stream extension
 LFP_PREFIX = "Hub"               # Hub-*.ns2: local field potential
@@ -47,9 +49,13 @@ UNIT_TO_MICROVOLTS: dict[str, float] = {
 }
 MICROVOLTS_LABEL = "microVolts"
 
-# Online-spike "unit" ids that are not sorted single units: 0 = unsorted
-# threshold crossings, 255 = noise/invalidated. Dropped unless include_unsorted=True.
-UNSORTED_UNIT_IDS = (0, 255)
+# Online-spike "unit" ids that are not sorted single units.
+UNSORTED_UNIT_ID = 0    # threshold crossings; dropped when include_unsorted=False
+NOISE_UNIT_ID = 255     # flagged by Central; dropped when exclude_noise=True
+
+# The analog-input scale (nV/bit) does not fit the NEV header's 16-bit field and
+# wraps to 21516; NPMK's openNEV substitutes the true value, so we do too.
+DIGITIZATION_OVERFLOW = {21516: 152592.547}
 
 # ── Trial-segmentation defaults (ms) ───────────────────────────────────────
 # Window per trial = [Start - pre, End + post]; spikes binned at bin width.
