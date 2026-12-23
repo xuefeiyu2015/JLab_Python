@@ -3,12 +3,13 @@
 Python package for loading and exporting Blackrock NEV/NSx data from JLab experiments.
 Replicates the output of `BackRockFileLoader.m` / `BlackrockLoader.m` [Matlab Version](https://github.com/xuefeiyu2015/JLab) — same parsing schema, segmentation, and output products.
 
-Last update: Xuefei Yu, 10-21-2026
+Last update: Xuefei Yu, 12-22-2026
 
 
 ## What it does
 
-A session is split across files by **filename prefix**, and the loader picks each
+A date folder can hold **several recording sessions**, each tagged `t<HHMM>` in its file names
+(see [Multiple sessions per date](#multiple-sessions-per-date)). Each session is split across files by **filename prefix**, and the loader picks each
 file by its role (mirroring the MATLAB `BlackrockLoader`):
 
 - `HUB-*.nev` → behavioral trial event comments, parsed into a trial-based structure
@@ -16,21 +17,21 @@ file by its role (mirroring the MATLAB `BlackrockLoader`):
   wrote them there)
 - `NSP-*.ns2` → eye data (channels 1-3) and the photodiode (channels 4-6), segmented per trial
 - `Hub-*.ns2` → local field potential, segmented per trial
-- `HUB-*.nev` → online spike timing, rasterized per trial
-- `HUB-*.nev` → online spike **waveforms**, segmented per trial (opt-in `load_online_wave=True`)
+- `HUB-*.nev` + `NSP-*.nev` → online spike timing, merged in time order and rasterized per trial
+- `HUB-*.nev` + `NSP-*.nev` → online spike **waveforms**, segmented per trial (opt-in `load_online_wave=True`)
 
 Outputs (written to `export_data/<Date>/`) — the same contents as the MATLAB loader, with
 the same filenames minus the `_matlab` suffix:
 
 | File | MATLAB variable | Gate |
 |---|---|---|
-| `Blackrock_<date>_expmeta.txt` | — | always |
-| `Blackrock_<date>_trials.csv` | — | always |
-| `Blackrock_<date>_eye.mat` | `eye` | `load_eye=True` |
-| `Blackrock_<date>_photodiode.mat` | `photodiode` | `load_photodiode=True` |
-| `Blackrock_<date>_lfp.mat` | `lfp` | `load_lfp=True` |
-| `Blackrock_<date>_spikes.mat` | `online_spike` | `load_online_spikes=True` |
-| `Blackrock_<date>_spikes_waveform.mat` | `online_spike_waveform` | `load_online_wave=True` |
+| `Blackrock_<date>_<tLabel>_expmeta.txt` | — | always |
+| `Blackrock_<date>_<tLabel>_trials.csv` | — | always |
+| `Blackrock_<date>_<tLabel>_eye.mat` | `eye` | `load_eye=True` |
+| `Blackrock_<date>_<tLabel>_photodiode.mat` | `photodiode` | `load_photodiode=True` |
+| `Blackrock_<date>_<tLabel>_lfp.mat` | `lfp` | `load_lfp=True` |
+| `Blackrock_<date>_<tLabel>_spikes.mat` | `online_spike` | `load_online_spikes=True` |
+| `Blackrock_<date>_<tLabel>_spikes_waveform.mat` | `online_spike_waveform` | `load_online_wave=True` |
 
 The photodiode normally rides on channels 4-6 of the **same** `NSP-*.ns2` as the eye, so it
 costs no extra read: that stream is segmented once and the result split by row. It falls
@@ -104,6 +105,9 @@ exactly** — the only difference is the deliberately added `info.Unit`:
 
 Reproduce with `tests/` for the unit level, or by exporting the same session from both
 pipelines and diffing the `.mat` files field by field.
+
+Re-verified after the multi-session update on `Monkey Porthos` 2026-12-03 to 2026-12-15 (18
+sessions, no LFP files): every product identical to the MATLAB export, again except `info.Unit`.
 
 ### Exact integer-tick window arithmetic
 
@@ -236,13 +240,13 @@ Your data must be laid out like this:
         │       └── Hub-*.ns2       ← optional LFP
         └── export_data/            ← created automatically
             └── <Date>/
-                ├── Blackrock_<Date>_expmeta.txt
-                ├── Blackrock_<Date>_trials.csv
-                ├── Blackrock_<Date>_eye.mat             ← if load_eye=True
-                ├── Blackrock_<Date>_photodiode.mat      ← if load_photodiode=True
-                ├── Blackrock_<Date>_lfp.mat             ← if load_lfp=True
-                ├── Blackrock_<Date>_spikes.mat          ← if load_online_spikes=True
-                └── Blackrock_<Date>_spikes_waveform.mat ← if load_online_wave=True
+                ├── Blackrock_<Date>_<tLabel>_expmeta.txt
+                ├── Blackrock_<Date>_<tLabel>_trials.csv
+                ├── Blackrock_<Date>_<tLabel>_eye.mat                ← if load_eye=True
+                ├── Blackrock_<Date>_<tLabel>_photodiode.mat         ← if load_photodiode=True
+                ├── Blackrock_<Date>_<tLabel>_lfp.mat                ← if load_lfp=True
+                ├── Blackrock_<Date>_<tLabel>_spikes.mat             ← if load_online_spikes=True
+                └── Blackrock_<Date>_<tLabel>_spikes_waveform.mat    ← if load_online_wave=True
 ```
 
 Build the **session path** from your own folder structure, then pass it with the
@@ -274,20 +278,42 @@ Defaults you can override in the constructor:
 | `load_eye` | `False` | load + segment the eye channels of the `NSP-*.ns2` file |
 | `load_photodiode` | `False` | produce the photodiode product (channels 4-6 of the eye `.ns2`, else a dedicated `NSP-*.ns4`) |
 | `load_lfp` | `False` | load + segment the `Hub-*.ns2` LFP file |
-| `load_online_spikes` | `False` | load + rasterize online spikes from the `HUB-*.nev` file |
-| `load_online_wave` | `False` | also segment per-spike waveforms (µV) from the `HUB-*.nev` file; implies reading spikes |
-| `include_unsorted` | `False` | keep unsorted (unit 0) + noise (255) online spikes. Default `False` → only sorted units 1–5 are exported (applies to **both** spikes and waveforms) |
+| `load_online_spikes` | `False` | load + rasterize online spikes from the `HUB-*.nev` + `NSP-*.nev` files |
+| `load_online_wave` | `False` | also segment per-spike waveforms (µV) from the same files; implies reading spikes |
+| `session` | auto | which session of the date to load, e.g. `"t1151"`; required when the folder holds several |
+| `spike_prefix` | `("HUB", "NSP")` | spike sources to merge; `"HUB"` or `"NSP"` reads that file only |
+| `spike_channels` | `None` | electrode ids to keep (`None` = all). Analog input *k* is electrode 128+*k*, so ainp16 = 144 |
+| `include_unsorted` | `True` | keep unsorted (unit 0) online spikes (applies to **both** spikes and waveforms) |
+| `exclude_noise` | `True` | drop noise (unit 255) spikes; independent of `include_unsorted` |
 | `eye_marker` | `"ns2"` | eye NSx extension (use `"ns6"` etc. for other rates) |
 | `eye_channels` | `(1, 2, 3)` | 1-based eye rows in the eye `.ns2` (MATLAB convention) |
 | `photodiode_channels` | `(4, 5, 6)` | 1-based photodiode rows in the same file |
 | `photodiode_use_separate_file` | `False` | skip the channel split and read `NSP-*.ns4` directly |
 | `to_microvolts` | `False` | load the continuous streams in true µV (see "A note on units"); default keeps MATLAB's numbers and records the real unit in `info.Unit` |
-| `nev_filename` | auto | pick a specific comment `.nev` instead of the `NSP-*` auto-pick |
+| `nev_filename` | auto | pick a specific comment `.nev` instead of the auto-pick (also selects its session) |
 | `eye_filename` | auto | pick a specific eye NSx file instead of the `NSP-*` auto-pick |
-| `spike_nev_filename` | auto | pick a specific spike `.nev` instead of the `HUB-*` auto-pick |
+| `spike_nev_filename` | auto | pick a specific spike `.nev` instead of merging the auto-picked files |
 | `pre_ms`, `post_ms` | `500` | trial-segmentation buffers (ms): window = `[Start - pre, End + post]` |
 | `bin_ms` | `1` | spike-raster bin width (ms) |
 | `isi_violation_ms` | `1` | refractory window (ms) for `info.ViolationRate` |
+
+## Multiple sessions per date
+
+A session is defined by its comment `.nev`; every other file belongs to the session whose name
+it shares once the `Hub1-` / `NSP-` prefix is removed. All lookups are scoped to one session, so
+the eye file of one recording is never paired with the comments of another, and exports are named
+`Blackrock_<date>_<tLabel>_*`.
+
+```python
+BlackRockLoader.list_sessions(Session_Path, "2026-12-04")      # print the inventory; opens nothing
+
+loader = BlackRockLoader(Session_Path, "2026-12-04", session="t1151", load_eye=True)   # one session
+report = BlackRockLoader.run_batch(Session_Path, "2026-12-04", load_eye=True)          # all of them
+```
+
+`session` can be omitted when the folder holds one session. With several, omitting it raises an
+error listing the labels. A file whose name does not match its session (e.g. a repaired
+`..._fixed.ns2`) is not picked up automatically: rename it, or pass `eye_filename=`.
 
 ## Quick start
 
@@ -306,8 +332,8 @@ loader = BlackRockLoader(
     load_eye=True,             # segment the NSP-*.ns2 eye channels
     load_photodiode=True,      # ch 4-6 of the same NSP-*.ns2
     load_lfp=True,             # segment the Hub-*.ns2 LFP file
-    load_online_spikes=True,   # rasterize online spikes from the HUB-*.nev file
-    load_online_wave=True,     # also segment per-spike waveforms (µV) from the HUB-*.nev file
+    load_online_spikes=True,   # rasterize online spikes from the spike .nev files
+    load_online_wave=True,     # also segment per-spike waveforms (µV) from the spike .nev files
     # nev_filename="...",      # optional: pick a specific comment .nev (else largest NSP-*)
     # eye_marker="ns2",        # eye NSx extension; default "ns2", e.g. "ns6"
     # eye_filename="...",      # optional: pick a specific eye NSx file
@@ -323,39 +349,40 @@ for f in files:
 
 Output:
 ```
-Comment NEV   : NSP-Porthos_20260617.nev
-Eye file      : NSP-Porthos_20260617.ns2
-LFP file      : Hub1-Porthos_20260617.ns2
-Spike NEV     : HUB-Porthos_20260617.nev (spikes+waveforms)
+Session       : t1030
+Comment NEV   : NSP-Porthos_20260617_t1030_xxx.nev
+Eye file      : NSP-Porthos_20260617_t1030_xxx.ns2
+LFP file      : Hub1-Porthos_20260617_t1030_xxx.ns2
+Spike NEV     : HUB-Porthos_20260617_t1030_xxx.nev (spikes+waveforms)
 Output dir    : /path/to/your/Data/Monkey Porthos/in_lab/export_data/2026-06-17
-Loading NEV: NSP-Porthos_20260617.nev  (210 events)
+Loading NEV: NSP-Porthos_20260617_t1030_xxx.nev  (210 events)
   68 trials parsed (68 complete), 1 session(s)
-Loading eye: NSP-Porthos_20260617.ns2
+Loading eye: NSP-Porthos_20260617_t1030_xxx.ns2
   6 channels, 279280 samples, 1000.0 Hz
   Photodiode: channels [4, 5, 6] of the eye ns2
-  Eye segmented (68 trials) -> Blackrock_2026-06-17_eye.mat
-  Photodiode segmented (68 trials) -> Blackrock_2026-06-17_photodiode.mat
-Loading lfp: Hub1-Porthos_20260617.ns2
+  Eye segmented (68 trials) -> Blackrock_2026-06-17_t1030_eye.mat
+  Photodiode segmented (68 trials) -> Blackrock_2026-06-17_t1030_photodiode.mat
+Loading lfp: Hub1-Porthos_20260617_t1030_xxx.ns2
   16 channels, 279280 samples, 1000.0 Hz
-  LFP segmented (68 trials) -> Blackrock_2026-06-17_lfp.mat
-Loading spikes: HUB-Porthos_20260617.nev
-  15234 spikes loaded
-  Spikes rasterized (24 units x 68 trials) -> Blackrock_2026-06-17_spikes.mat
+  LFP segmented (68 trials) -> Blackrock_2026-06-17_t1030_lfp.mat
+Loading spikes: HUB-Porthos_20260617_t1030_xxx.nev
+  HUB-Porthos_20260617_t1030_xxx.nev: 15234; kept 15234, dropped 0 (unit(s) [255])
+  Spikes rasterized (24 units x 68 trials) -> Blackrock_2026-06-17_t1030_spikes.mat
 
 Output folder: /path/to/your/Data/Monkey Porthos/in_lab/export_data/2026-06-17
-  Blackrock_2026-06-17_expmeta.txt
-  Blackrock_2026-06-17_trials.csv
-  Blackrock_2026-06-17_eye.mat
-  Blackrock_2026-06-17_photodiode.mat
-  Blackrock_2026-06-17_lfp.mat
-  Blackrock_2026-06-17_spikes.mat
+  Blackrock_2026-06-17_t1030_expmeta.txt
+  Blackrock_2026-06-17_t1030_trials.csv
+  Blackrock_2026-06-17_t1030_eye.mat
+  Blackrock_2026-06-17_t1030_photodiode.mat
+  Blackrock_2026-06-17_t1030_lfp.mat
+  Blackrock_2026-06-17_t1030_spikes.mat
 ```
 
-## Batch loading (multiple dates)
+## Batch loading (multiple sessions / dates)
 
 To process more than one session at once, use the `run_batch` **classmethod**. Pass
 a **list of dates**, or omit `dates` to auto-discover every `YYYY-MM-DD` folder under
-`raw_data/`. It builds one single-date `BlackRockLoader` per date, runs it through the
+`raw_data/`. It inventories the sessions of every date, builds one `BlackRockLoader` per session, runs it through the
 same load + export pipeline, and returns a summary list.
 
 ```python
@@ -367,37 +394,38 @@ Session_Path = Path("/path/to/your/Data") / "Monkey Porthos" / "in_lab"
 # Specific dates
 report = BlackRockLoader.run_batch(Session_Path, dates=["2026-06-17", "2026-06-18"])
 
-# Every date folder under raw_data/, also exporting eye + spikes, skipping already-done dates
+# Every date folder under raw_data/, also exporting eye + spikes, skipping already-done sessions
 report = BlackRockLoader.run_batch(
     Session_Path, load_eye=True, load_online_spikes=True, skip_existing=True
 )
 
 for r in report:
-    print(r["date"], r["status"])           # "ok" | "skipped" | "failed"
+    print(r["date"], r["session"], r["status"])   # "ok" | "skipped" | "failed"
     if r["status"] == "ok":
         print(" ", r["output_dir"], r["files"])
     elif r["status"] == "failed":
         print(" ", r["error"])
 ```
 
-**Continue-on-error:** a date that fails (e.g. missing `.nev`, parse error) is
+**Continue-on-error:** a session that fails (e.g. missing `.nev`, parse error) is
 recorded and skipped so the batch always finishes — the failure shows up in the
 report with an `"error"` message instead of raising.
 
 ```
-Batch: 3 date folder(s)
-[1/3] 2026-06-17  ... OK
-[2/3] 2026-06-18  ... FAILED (No *.nev file found in: .../raw_data/2026-06-18)
-[3/3] 2026-06-19  ... OK
+Batch: 3 session(s) in 2 date folder(s)
+[1/3] 2026-12-03 t1328  ... OK
+[2/3] 2026-12-03 t1345  ... OK
+[3/3] 2026-12-05  ... FAILED (no comment .nev found in .../raw_data/2026-12-05)
 
 Done: 2 ok, 0 skipped, 1 failed
 ```
 
-**Report structure** — one dict per date:
+**Report structure** — one dict per session:
 
 | Key | Always present | Description |
 |---|---|---|
 | `date` | yes | The `YYYY-MM-DD` string |
+| `session` | yes | Session label, e.g. `"t1328"` (`None` when the date has no session) |
 | `status` | yes | `"ok"`, `"skipped"`, or `"failed"` |
 | `output_dir` | on `"ok"` | `Path` to the export folder |
 | `files` | on `"ok"` | List of exported filenames |
@@ -408,13 +436,15 @@ Done: 2 ok, 0 skipped, 1 failed
 | Parameter | Default | Purpose |
 |---|---|---|
 | `dates` | `None` | List of dates, or `None`/empty to auto-discover every `YYYY-MM-DD` folder |
-| `skip_existing` | `False` | Skip dates whose `_expmeta.txt` **and** `_trials.csv` already exist |
+| `skip_existing` | `False` | Skip sessions whose `_expmeta.txt` **and** `_trials.csv` already exist |
 | `load_eye` | `False` | Also segment + export each date's `NSP-*.ns2` eye channels |
 | `load_photodiode` | `False` | Also export the photodiode (ch 4-6 of the eye `.ns2`) |
 | `load_lfp` | `False` | Also segment + export each date's `Hub-*.ns2` LFP |
 | `load_online_spikes` | `False` | Also rasterize + export online spikes from the `HUB-*.nev` file |
 | `load_online_wave` | `False` | Also segment + export per-spike waveforms from the `HUB-*.nev` file |
-| `include_unsorted` | `False` | Keep unsorted (unit 0) + noise (255) spikes; default `False` → sorted units only |
+| `include_unsorted` | `True` | Keep unsorted (unit 0) spikes |
+| `exclude_noise` | `True` | Drop noise (unit 255) spikes |
+| `spike_prefix`, `spike_channels` | all | Spike sources to merge / electrode ids to keep |
 | `eye_marker` | `"ns2"` | eye NSx extension to load when `load_eye=True` |
 | `pre_ms`, `post_ms` | `500` | Trial-segmentation buffers (ms) |
 | `bin_ms` | `1` | Spike-raster bin width (ms) |
@@ -422,11 +452,9 @@ Done: 2 ok, 0 skipped, 1 failed
 | `output_folder` | `"export_data"` | Export sub-folder name |
 | `verbose` | `True` | Print per-date progress |
 
-> **Note:** batch mode auto-detects the **largest** matching file per role prefix in
-> each date folder (`NSP-*` for comments/eye, `Hub-*` for LFP, `HUB-*` for spikes) — there's
-> no per-date `nev_filename`/`eye_filename`. If a folder has several recordings and you need
-> a specific one, load that date with a single `BlackRockLoader` instead. The same
-> applies to per-session inspection like `print_summary()`.
+> **Note:** within each session, batch mode takes the **largest** matching file per role prefix —
+> there's no per-session `nev_filename`/`eye_filename`. To override a file, load that session with
+> a single `BlackRockLoader` instead.
 
 ## Notebooks
 
@@ -525,16 +553,16 @@ same `timeseq` layout as above, plus:
 | `info.MeanWaveform` | units × samples | mean waveform (µV) over **all** of the unit's spikes; empty unless `load_online_wave=True` |
 | `info.MeanWaveformUnit` | — | `"microVolts"` |
 
-By default rows are restricted to **sorted units** (unit 0 unsorted + unit 255 noise are
-dropped); pass `include_unsorted=True` to keep all units.
+By default unsorted spikes (unit 0) are kept and noise (unit 255) is dropped. Pass
+`include_unsorted=False` for sorted units only, `exclude_noise=False` to keep the noise.
 
 ### `_waveforms.mat`
 Per-spike waveforms segmented into trials. A MATLAB struct `online_spike_waveform`
 mirroring `segmentSpikeWaveforms`. Rows are the same `(channel, unit)` order as
 `_spikes.mat`, so waveform rows line up 1:1 with the raster rows. The raw int16 waveforms
 are scaled to µV per electrode (`DigitizationFactor / 1000`), like the MATLAB loader.
-Keeping only sorted units (the `include_unsorted=False` default) is what keeps this dense
-array small / the v7.3 file from getting huge; `include_unsorted=True` restores all units.
+Unsorted spikes are included by default and can make this dense array very large on
+multi-channel recordings; pass `include_unsorted=False` (or `spike_channels=[...]`) to shrink it.
 
 | Field | Shape | Description |
 |---|---|---|
